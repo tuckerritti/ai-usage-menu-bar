@@ -13,14 +13,16 @@ struct UsageChecks {
         assert(parsedClaude.error == nil)
         assert(parsedClaude.readings[.claudeSession]?.usedPercent == 12)
         assert(parsedClaude.readings[.claudeWeekly]?.usedPercent == 19)
-        assert(parsedClaude.readings[.claudeFable]?.usedPercent == 34)
+        assert(parsedClaude.readings[.claudeModel("Fable")]?.usedPercent == 34)
         assert(parsedClaude.readings[.claudeSession]?.resetDescription == "Sep 10 at 9:29pm (America/New_York)")
+        let weeklyClaude = UsageClient.parseClaude(claude.components(separatedBy: .newlines).dropFirst().joined(separator: "\n"))
+        assert(weeklyClaude.error == nil && weeklyClaude.readings.count == 2 && weeklyClaude.readings[.claudeSession] == nil)
         let partial = UsageClient.parseClaude("Current session: 0% used\nPer-model breakdown unavailable (rate limited)")
         assert(partial.readings[.claudeSession]?.usedPercent == 0)
-        assert(partial.readings[.claudeFable] == nil && partial.error != nil)
+        assert(partial.readings[.claudeModel("Fable")] == nil && partial.error != nil)
         assert(UsageClient.parseClaude("Current session: 101% used").readings.isEmpty)
         assert(UsageClient.parseClaude("Current session: -1% used").readings.isEmpty)
-        assert(UsageClient.parseClaude(claude.replacingOccurrences(of: "(Fable)", with: "(Fable 5.1)")).readings[.claudeFable]?.usedPercent == 34)
+        assert(UsageClient.parseClaude(claude.replacingOccurrences(of: "(Fable)", with: "(Fable 5.1)")).readings[.claudeModel("Fable 5.1")]?.usedPercent == 34)
 
         setenv("TZ", "UTC", 1)
         NSTimeZone.resetSystemTimeZone()
@@ -40,9 +42,14 @@ struct UsageChecks {
         assert(UsageClient.parseCodex(String(codex.dropLast())) == nil, "A partially written reply is not an answer yet")
         assert(UsageClient.parseCodex(codex.components(separatedBy: .newlines).dropLast().joined(separator: "\n")) == nil)
         let noWeekly = UsageClient.parseCodex(codex.replacingOccurrences(of: "10080", with: "1440"))
-        assert(noWeekly?.readings.isEmpty == true && noWeekly?.error != nil)
-        assert(UsageClient.parseCodex(codex.replacingOccurrences(of: ":63,", with: ":101,"))?.readings.isEmpty == true)
+        assert(noWeekly?.readings.count == 2 && noWeekly?.error == nil)
+        assert(UsageClient.parseCodex(codex.replacingOccurrences(of: ":63,", with: ":101,"))?.error != nil)
         assert(UsageClient.parseCodex(codex.replacingOccurrences(of: ":63,", with: ":100,"))?.readings[.codexWeekly]?.usedPercent == 100)
+        let named = #"{"id":2,"result":{"rateLimits":{"planType":"pro","primary":null},"rateLimitsByLimitId":{"spark":{"limitName":"Spark","primary":{"usedPercent":17,"windowDurationMins":300}}}}}"#
+        let spark = UsageClient.parseCodex(named)
+        assert(spark?.plan == "pro" && spark?.readings.keys.first?.title == "Spark · 5-hour")
+        let empty = UsageClient.parseCodex(#"{"id":2,"result":{"rateLimits":{"planType":"enterprise","primary":null,"secondary":null}}}"#)
+        assert(empty != nil && empty?.error == nil && empty?.readings.isEmpty == true)
         let signedOut = UsageClient.parseCodex(#"{"id":2,"error":{"code":-32600,"message":"not signed in"}}"#)
         assert(signedOut?.readings.isEmpty == true && signedOut?.error?.contains("not signed in") == true)
         unsetenv("TZ")
@@ -50,7 +57,7 @@ struct UsageChecks {
 
         let cleaned = TerminalText.clean("\u{1B}[32m" + claude + "\u{1B}[0m\u{1B}]0;private title\u{07}")
         assert(!cleaned.contains("\u{1B}") && !cleaned.contains("private title"))
-        assert(UsageClient.parseClaude("\u{1B}[32m" + claude + "\u{1B}[0m").readings[.claudeFable]?.usedPercent == 34)
+        assert(UsageClient.parseClaude("\u{1B}[32m" + claude + "\u{1B}[0m").readings[.claudeModel("Fable")]?.usedPercent == 34)
         for (percent, expected) in [(49.0, NSColor.systemGreen), (49.5, .systemGreen), (50, .systemOrange), (79, .systemOrange), (79.5, .systemOrange), (80, .systemRed)] {
             assert(MetricState(reading: UsageReading(usedPercent: percent, resetDescription: nil), updatedAt: Date()).color == expected)
         }
@@ -75,9 +82,9 @@ struct UsageChecks {
             var failed = false
             for provider in UsageProvider.allCases {
                 let result = await UsageClient.fetch(provider, path: path)
-                for metric in UsageMetric.allCases {
+                for metric in result.readings.keys.sorted(by: UsageMetric.precedes) {
                     if let reading = result.readings[metric] {
-                        print("\(metric.rawValue): \(reading.usedPercent)% used; resets \(reading.resetDescription ?? "unavailable")")
+                        print("\(metric.accessibilityName): \(reading.usedPercent)% used; resets \(reading.resetDescription ?? "unavailable")")
                     }
                 }
                 if let error = result.error {
@@ -203,6 +210,24 @@ struct UsageChecks {
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: nil)
         try? await Task.sleep(for: .milliseconds(100))
         assert(store.lastAttempt == lastAttempt && store.refreshing.isEmpty, "Window focus must not trigger a refresh")
+
+        // The newest successful snapshot defines which limits the account has.
+        let weekly = directory.appendingPathComponent("weekly-output")
+        let gate = directory.appendingPathComponent("original-claude")
+        try! FileManager.default.copyItem(at: claude, to: gate)
+        try! "#!/bin/sh\nprintf 'Current week (all models): 21%% used\\n'\n".write(to: weekly, atomically: true, encoding: .utf8)
+        try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: weekly.path)
+        try! FileManager.default.removeItem(at: claude)
+        try! FileManager.default.copyItem(at: weekly, to: claude)
+        store.refresh()
+        await waitUntil { store.refreshing.isEmpty }
+        assert(store.visibleMetrics(.claude) == [.claudeWeekly])
+        assert(store.headline(.claude) == .claudeWeekly && store.errors[.claude] == nil)
+        try! FileManager.default.removeItem(at: claude)
+        store.refresh()
+        await waitUntil { store.refreshing.isEmpty }
+        assert(store.state(.claudeWeekly).isStale && store.headline(.claude) == .claudeWeekly)
+        try! FileManager.default.moveItem(at: gate, to: claude)
 
         // Quitting must also cancel every overlapping request.
         var pids: [pid_t] = []

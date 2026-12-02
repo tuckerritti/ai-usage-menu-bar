@@ -4,8 +4,31 @@ enum UsageProvider: String, CaseIterable, Sendable {
     case claude, codex
 }
 
-enum UsageMetric: String, CaseIterable, Sendable {
-    case claudeSession, claudeWeekly, claudeFable, codexWeekly
+struct UsageMetric: Hashable, Sendable {
+    let provider: UsageProvider
+    let title: String
+    let bucket: String
+    let order: Int
+
+    init(_ provider: UsageProvider, _ title: String, bucket: String = "", order: Int) {
+        self.provider = provider
+        self.title = title
+        self.bucket = bucket
+        self.order = order
+    }
+
+    static let claudeSession = UsageMetric(.claude, "Session", order: 0)
+    static let claudeWeekly = UsageMetric(.claude, "Weekly · all models", order: 1)
+    static func claudeModel(_ model: String) -> Self { Self(.claude, "Weekly · \(model)", order: 2) }
+    static let codexWeekly = UsageMetric(.codex, "Weekly", order: 10_080)
+
+    var accessibilityName: String {
+        "\(provider == .claude ? "Claude" : "Codex") \(title)"
+    }
+
+    static func precedes(_ lhs: Self, _ rhs: Self) -> Bool {
+        (lhs.bucket, lhs.order, lhs.title) < (rhs.bucket, rhs.order, rhs.title)
+    }
 }
 
 struct UsageReading: Sendable {
@@ -16,6 +39,7 @@ struct UsageReading: Sendable {
 struct UsageFetchResult: Sendable {
     let readings: [UsageMetric: UsageReading]
     let error: String?
+    var plan: String? = nil
 }
 
 enum UsageClient {
@@ -40,27 +64,29 @@ enum UsageClient {
 
     static func parseClaude(_ output: String) -> UsageFetchResult {
         let text = TerminalText.clean(output)
-        let labels: [(UsageMetric, String)] = [
-            (.claudeSession, "Current session"),
-            (.claudeWeekly, "Current week \\(all models\\)"),
-            (.claudeFable, "Current week \\(Fable[^)]*\\)")
-        ]
+        let pattern = #"(?i)^(Current session|Current week(?: \(([^)]+)\))?):\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*resets\s+(.+))?\s*$"#
         var readings: [UsageMetric: UsageReading] = [:]
-        for (metric, label) in labels {
-            let pattern = "(?im)^" + label + ":\\s*([0-9]+(?:\\.[0-9]+)?)% used(?:[ \\t]*·[ \\t]*resets[ \\t]+([^\\r\\n]+))?[ \\t]*$"
-            guard let match = captures(pattern, in: text),
-                  let percent = Double(match[0]), (0...100).contains(percent) else { continue }
-            readings[metric] = UsageReading(usedPercent: percent, resetDescription: match[1].nilIfEmpty)
+        var malformed = false
+        for line in text.components(separatedBy: .newlines) {
+            let line = line.trimmingCharacters(in: .whitespaces)
+            guard line.lowercased().hasPrefix("current session:") || line.lowercased().hasPrefix("current week") else { continue }
+            guard let match = captures(pattern, in: line), let percent = Double(match[2]), (0...100).contains(percent) else {
+                malformed = true
+                continue
+            }
+            let metric: UsageMetric
+            if match[0].lowercased() == "current session" { metric = .claudeSession }
+            else if match[1].isEmpty || match[1].lowercased() == "all models" { metric = .claudeWeekly }
+            else { metric = .claudeModel(match[1]) }
+            readings[metric] = UsageReading(usedPercent: percent, resetDescription: match[3].nilIfEmpty)
         }
         let error: String?
-        if readings.count == labels.count {
-            error = nil
-        } else if text.localizedCaseInsensitiveContains("rate limit") {
+        if text.localizedCaseInsensitiveContains("rate limit") {
             error = "Claude usage is temporarily rate limited. Try again later."
-        } else if readings.isEmpty {
-            error = "Claude did not report usage. Run claude /usage in Terminal to check sign-in and CLI compatibility."
+        } else if malformed || readings.isEmpty {
+            error = "Claude did not report readable usage for one or more limits. Check claude /usage in Terminal."
         } else {
-            error = "Claude did not report every usage limit. Missing values are unavailable."
+            error = nil
         }
         return UsageFetchResult(readings: readings, error: error)
     }
@@ -80,17 +106,44 @@ enum UsageClient {
         if let error = reply.error {
             return UsageFetchResult(readings: [:], error: "Codex could not read usage: \(error.message)")
         }
-        let windows = [reply.result?.rateLimits.primary, reply.result?.rateLimits.secondary].compactMap { $0 }
-        guard let weekly = windows.first(where: { $0.windowDurationMins == 10_080 }), (0...100).contains(weekly.usedPercent) else {
-            return UsageFetchResult(readings: [:], error: "Codex did not report its weekly limit. Run codex /status in Terminal to check sign-in and CLI compatibility.")
+        guard let result = reply.result else {
+            return UsageFetchResult(readings: [:], error: "Codex returned an unreadable usage response.")
         }
-        let reset = weekly.resetsAt.map { seconds in
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "h:mm a 'on' d MMM"
-            return formatter.string(from: Date(timeIntervalSince1970: seconds))
+        var buckets = result.rateLimitsByLimitId ?? [:]
+        if let base = result.rateLimits {
+            let id = base.limitId ?? "codex"
+            if buckets[id] == nil { buckets[id] = base }
         }
-        return UsageFetchResult(readings: [.codexWeekly: UsageReading(usedPercent: weekly.usedPercent, resetDescription: reset)], error: nil)
+        guard !buckets.isEmpty else {
+            return UsageFetchResult(readings: [:], error: "Codex did not return usage information.")
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "h:mm a 'on' d MMM"
+        var readings: [UsageMetric: UsageReading] = [:]
+        var invalid = false
+        for (id, limits) in buckets {
+            let bucket = id == "codex" ? "" : id
+            for (slot, window) in [("Primary", limits.primary), ("Secondary", limits.secondary)] {
+                guard let window else { continue }
+                guard (0...100).contains(window.usedPercent) else { invalid = true; continue }
+                let duration = window.windowDurationMins
+                let label: String
+                switch duration {
+                case 300: label = "5-hour"
+                case 1440: label = "Daily"
+                case 10_080: label = "Weekly"
+                case let minutes? where minutes > 0: label = "\(minutes)-minute"
+                default: label = slot
+                }
+                let title = bucket.isEmpty ? label : "\(limits.limitName ?? id) · \(label)"
+                let metric = UsageMetric(.codex, title, bucket: bucket, order: duration ?? (slot == "Primary" ? Int.max - 1 : Int.max))
+                let reset = window.resetsAt.map { formatter.string(from: Date(timeIntervalSince1970: $0)) }
+                readings[metric] = UsageReading(usedPercent: window.usedPercent, resetDescription: reset)
+            }
+        }
+        return UsageFetchResult(readings: readings, error: invalid ? "Codex returned an invalid usage percentage." : nil,
+                                plan: result.rateLimits?.planType ?? buckets.sorted { $0.key < $1.key }.compactMap { $0.value.planType }.first)
     }
 
     private static func captures(_ pattern: String, in text: String) -> [String]? {
@@ -109,10 +162,16 @@ private struct CodexReply: Decodable {
         let resetsAt: Double?
     }
     struct Limits: Decodable {
+        let planType: String?
+        let limitName: String?
+        let limitId: String?
         let primary: Window?
         let secondary: Window?
     }
-    struct Result: Decodable { let rateLimits: Limits }
+    struct Result: Decodable {
+        let rateLimits: Limits?
+        let rateLimitsByLimitId: [String: Limits]?
+    }
     struct Failure: Decodable { let message: String }
     let id: Int?
     let result: Result?
