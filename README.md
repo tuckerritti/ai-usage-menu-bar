@@ -1,6 +1,10 @@
 # AI Usage
 
-A native macOS menu bar app showing Claude and Codex usage beside their logos. Click it for Claude session, Claude weekly, Claude Fable weekly, and Codex weekly allowances, including reset times. Percentages mean **remaining**. Readings come from the signed-in `claude` and `codex` CLIs on your shell's `PATH`.
+A native macOS menu bar app showing Claude and Codex usage beside their logos. Click either logo to see the usage windows and reset times reported for your subscriptions. Percentages mean **remaining**. Readings come from the signed-in `claude` and `codex` CLIs on your shell's `PATH`.
+
+The menu bar shows Claude’s session allowance when available, then its all-model weekly allowance. Verified Ultra accounts have weekly limits, while an unverified Ultra account can still have a five-hour limit. The dropdown includes model-specific weekly limits such as Fable when Claude reports them. [Claude Ultra plan details](https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan)
+
+For Codex, the menu bar prefers the weekly allowance and falls back to an available window. The dropdown shows the reported plan, time windows, and named limit buckets. Accounts with no percentage windows can show “No percentage limits reported.” The app tracks percentage allowances; credit balances and pay-as-you-go charges use separate units. [Codex pricing and usage](https://developers.openai.com/codex/pricing/)
 
 ![AI Usage menu bar dropdown](docs/screenshot.png)
 

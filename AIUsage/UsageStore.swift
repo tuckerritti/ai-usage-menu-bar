@@ -5,30 +5,6 @@ extension UsageReading {
     var remainingPercent: Double { 100 - usedPercent }
 }
 
-extension UsageMetric {
-    var provider: UsageProvider {
-        self == .codexWeekly ? .codex : .claude
-    }
-
-    var title: String {
-        switch self {
-        case .claudeSession: return "Session"
-        case .claudeWeekly: return "Weekly · all models"
-        case .claudeFable: return "Weekly · Fable"
-        case .codexWeekly: return "Weekly"
-        }
-    }
-
-    var accessibilityName: String {
-        switch self {
-        case .claudeSession: return "Claude session"
-        case .claudeWeekly: return "Claude weekly, all models"
-        case .claudeFable: return "Claude Fable weekly"
-        case .codexWeekly: return "Codex weekly"
-        }
-    }
-}
-
 struct MetricState {
     var reading: UsageReading?
     var updatedAt: Date?
@@ -55,6 +31,8 @@ struct MetricState {
 @MainActor
 final class UsageStore: ObservableObject {
     @Published private(set) var metrics: [UsageMetric: MetricState] = [:]
+    @Published private(set) var plans: [UsageProvider: String] = [:]
+    @Published private(set) var completed: Set<UsageProvider> = []
     @Published private(set) var errors: [UsageProvider: String] = [:]
     @Published private(set) var lastAttempt: Date?
     @Published private var requests: [UUID: (provider: UsageProvider, task: Task<Void, Never>)] = [:]
@@ -107,15 +85,18 @@ final class UsageStore: ObservableObject {
                 defer { self.requests[id] = nil }
                 guard !Task.isCancelled, generation == self.generation else { return }
                 let fetchedAt = Date()
-                for metric in UsageMetric.allCases where metric.provider == provider {
-                    if let reading = result.readings[metric] {
-                        self.metrics[metric] = MetricState(reading: reading, updatedAt: fetchedAt)
+                for metric in self.visibleMetrics(provider) where result.readings[metric] == nil {
+                    if result.error == nil {
+                        self.metrics[metric] = nil
                     } else {
-                        var previous = self.state(metric)
-                        previous.failed = true
-                        self.metrics[metric] = previous
+                        self.metrics[metric]?.failed = true
                     }
                 }
+                for (metric, reading) in result.readings {
+                    self.metrics[metric] = MetricState(reading: reading, updatedAt: fetchedAt)
+                }
+                if result.error == nil || result.plan != nil { self.plans[provider] = result.plan }
+                self.completed.insert(provider)
                 self.errors[provider] = result.error
             }
             requests[id] = (provider, task)
@@ -134,11 +115,23 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    func visibleMetrics(_ provider: UsageProvider) -> [UsageMetric] {
+        metrics.keys.filter { $0.provider == provider }.sorted(by: UsageMetric.precedes)
+    }
+
+    func headline(_ provider: UsageProvider) -> UsageMetric? {
+        let preferred: UsageMetric = provider == .claude ? .claudeSession : .codexWeekly
+        let available = visibleMetrics(provider)
+        let fresh = available.filter { !state($0).isStale }
+        let candidates = fresh.isEmpty ? available : fresh
+        return candidates.contains(preferred) ? preferred : candidates.first
+    }
+
     var accessibilityLabel: String {
-        [.claudeSession, .codexWeekly].map { (metric: UsageMetric) in
+        UsageProvider.allCases.map { provider in
+            guard let metric = headline(provider) else { return "\(provider.rawValue.capitalized): Unavailable" }
             let value = state(metric)
-            let description = value.reading == nil ? "Unavailable" : "\(value.percentage) remaining\(value.isStale ? ", stale" : "")"
-            return "\(metric.accessibilityName): \(description)"
+            return "\(metric.accessibilityName): \(value.percentage) remaining\(value.isStale ? ", stale" : "")"
         }.joined(separator: "; ")
     }
 }

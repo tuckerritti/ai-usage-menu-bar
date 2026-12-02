@@ -76,8 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func menuBarImage() -> NSImage {
         let values: [(String, MetricState)] = [
-            ("ClaudeLogo", store.state(.claudeSession)),
-            ("ChatGPTLogo", store.state(.codexWeekly))
+            ("ClaudeLogo", store.headline(.claude).map(store.state) ?? MetricState()),
+            ("ChatGPTLogo", store.headline(.codex).map(store.state) ?? MetricState())
         ]
         let stacked = settings.stackedMenuBar
         let font = NSFont.monospacedDigitSystemFont(ofSize: stacked ? 9 : 12, weight: .medium)
@@ -134,9 +134,11 @@ private struct UsagePanel: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("AI Usage Remaining").font(.headline)
 
-            providerSection(.claude, title: "Claude", logo: "ClaudeLogo")
-            Divider()
-            providerSection(.codex, title: "Codex", logo: "ChatGPTLogo")
+            ViewThatFits(in: .vertical) {
+                providerSections
+                ScrollView { providerSections }.frame(height: 360)
+            }
+            .frame(maxHeight: 400)
             Divider()
 
             if isShowingSettings {
@@ -180,14 +182,28 @@ private struct UsagePanel: View {
         .frame(width: 320)
     }
 
+    private var providerSections: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            providerSection(.claude, title: "Claude", logo: "ClaudeLogo")
+            Divider()
+            providerSection(.codex, title: "Codex", logo: "ChatGPTLogo")
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func providerSection(_ provider: UsageProvider, title: String, logo: String) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 7) {
                 Image(logo).renderingMode(.template).resizable().scaledToFit().frame(width: 16, height: 16)
                     .accessibilityHidden(true)
                 Text(title).font(.system(size: 13, weight: .semibold))
+                if let plan = store.plans[provider] { Text(plan.capitalized).font(.caption).foregroundStyle(.secondary) }
             }
-            ForEach(UsageMetric.allCases.filter { $0.provider == provider }, id: \.self) { metric in
+            if store.visibleMetrics(provider).isEmpty && store.errors[provider] == nil {
+                Text(store.completed.contains(provider) ? "No percentage limits reported" : "Reading usage…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(store.visibleMetrics(provider), id: \.self) { metric in
                 UsageRow(metric: metric, state: store.state(metric), loading: store.refreshing.contains(provider))
             }
             if let error = store.errors[provider] {
