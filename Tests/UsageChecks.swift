@@ -36,6 +36,8 @@ struct UsageChecks {
         assert(parsedCodex?.error == nil)
         assert(parsedCodex?.readings[.codexWeekly]?.usedPercent == 63)
         assert(parsedCodex?.readings[.codexWeekly]?.resetDescription == "5:46 PM on 14 Oct")
+        let sameDuration = UsageClient.parseCodex(codex.replacingOccurrences(of: "10080", with: "300"))
+        assert(Set(sameDuration!.readings.keys.map(\.title)) == ["5-hour · Primary", "5-hour · Secondary"])
         let weeklyOnly = #"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":62,"windowDurationMins":10080,"resetsAt":null},"secondary":null}}}"#
         assert(UsageClient.parseCodex(weeklyOnly)?.readings[.codexWeekly]?.usedPercent == 62)
         assert(UsageClient.parseCodex(weeklyOnly)?.readings[.codexWeekly]?.resetDescription == nil)

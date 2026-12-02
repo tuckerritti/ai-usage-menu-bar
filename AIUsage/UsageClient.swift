@@ -136,7 +136,9 @@ enum UsageClient {
                 case let minutes? where minutes > 0: label = "\(minutes)-minute"
                 default: label = slot
                 }
-                let title = bucket.isEmpty ? label : "\(limits.limitName ?? id) · \(label)"
+                let sameDuration = duration != nil && limits.primary?.windowDurationMins == limits.secondary?.windowDurationMins
+                let windowLabel = sameDuration ? "\(label) · \(slot)" : label
+                let title = bucket.isEmpty ? windowLabel : "\(limits.limitName ?? id) · \(windowLabel)"
                 let metric = UsageMetric(.codex, title, bucket: bucket, order: duration ?? (slot == "Primary" ? Int.max - 1 : Int.max))
                 let reset = window.resetsAt.map { formatter.string(from: Date(timeIntervalSince1970: $0)) }
                 readings[metric] = UsageReading(usedPercent: window.usedPercent, resetDescription: reset)
