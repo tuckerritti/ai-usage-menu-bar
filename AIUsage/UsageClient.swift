@@ -64,7 +64,7 @@ enum UsageClient {
 
     static func parseClaude(_ output: String) -> UsageFetchResult {
         let text = TerminalText.clean(output)
-        let pattern = #"(?i)^(Current session|Current week(?: \(([^)]+)\))?):\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*resets\s+(.+))?\s*$"#
+        let pattern = #"(?i)^(Current session|Current week(?: \(([^)]+)\))?):\s*(\d+(?:\.\d+)?)% used(?:\s*·(?!\s*resets\s)[^·]+)*(?:\s*·\s*resets\s+(.+))?\s*$"#
         var readings: [UsageMetric: UsageReading] = [:]
         var malformed = false
         for line in text.components(separatedBy: .newlines) {
